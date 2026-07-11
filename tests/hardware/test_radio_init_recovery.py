@@ -290,6 +290,24 @@ class TestBasicRadioSetupRecovery:
         assert chip.mode == "STDBY_RC"
         assert chip.nss_wakes >= 1
 
+    def test_ineffective_reset_logs_actionable_diagnosis(self, caplog):
+        """When the NRST pulse has no observable effect (field-diagnosed on a
+        MeshAdv hat with a dead NRST trace), the warning must say the reset
+        was ineffective and point at the wiring - not just that init is
+        retrying."""
+        chip = FakeSX1262Chip(asleep=True)
+        radio = _wire_wrapper(chip, unclaimable={RESET_PIN})
+
+        with caplog.at_level(logging.WARNING):
+            assert radio._basic_radio_setup(use_busy_check=True) is True
+
+        wrapper_warnings = [
+            r.message for r in caplog.records if "SX1262" in r.name or "sx1262" in r.name
+        ]
+        assert any(
+            "ineffective" in m.lower() and "wiring" in m.lower() for m in wrapper_warnings
+        ), f"expected NRST-wiring diagnosis in warnings, got: {wrapper_warnings}"
+
     def test_retries_standby_when_chip_refuses_first_commands(self):
         """RadioLib: 'SX126x often refuses the first few commands after
         reset' - a single-shot SetStandby is not enough."""

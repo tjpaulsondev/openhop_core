@@ -302,9 +302,15 @@ class SX1262Radio(LoRaRadio):
         self.lora._busyTimeout = self._INIT_BUSY_TIMEOUT_MS
         try:
             if not self.lora.reset():
+                # Field-diagnosed on a MeshAdv hat: NRST can be driven fine at
+                # the SoC yet never reach the chip (broken trace/joint), so the
+                # pulse has no effect and BUSY stays high if the chip was
+                # asleep. Recovery below works regardless; say what's wrong.
                 logger.warning(
-                    "SX1262 hardware reset incomplete - "
-                    "relying on NSS wake + standby retries to recover the chip"
+                    "SX1262 hardware reset ineffective (BUSY still high after "
+                    "NRST pulse, or reset pin unavailable) - check the reset "
+                    "pin wiring/NRST trace. Recovering via NSS wake + standby "
+                    "retries"
                 )
             time.sleep(self._RADIO_TIMING_DELAY)  # Give hardware time to complete reset
 
