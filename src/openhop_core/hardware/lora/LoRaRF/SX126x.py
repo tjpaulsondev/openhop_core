@@ -1,3 +1,4 @@
+import logging
 import time
 
 # Optional import - spidev is only needed for hardware SPI (Raspberry Pi)
@@ -11,6 +12,8 @@ except ImportError:
 
 from ...signal_utils import snr_register_to_db
 from .base import BaseLoRa
+
+logger = logging.getLogger("SX126x")
 
 _gpio_manager = None
 
@@ -414,7 +417,15 @@ class SX126x(BaseLoRa):
     def reset(self) -> bool:
         reset_pin = _get_output_safe(self._reset)
         if reset_pin is None:
-            return True  # Continue if reset pin unavailable
+            # Not fatal by itself (the wake NOP + standby retries in the init
+            # path can still recover the chip), but it must never be silent -
+            # a skipped reset was one half of the warm-restart wedge.
+            logger.warning(
+                "Reset pin %s unavailable - skipping hardware reset, "
+                "chip may retain previous state",
+                self._reset,
+            )
+            return False
 
         reset_pin.write(False)  # periphery: write(False) = LOW
         time.sleep(0.001)
@@ -437,11 +448,45 @@ class SX126x(BaseLoRa):
         self.setStandby(self.STANDBY_RC)
         self._fixResistanceAntenna()
 
+    def wakeUpNop(self):
+        """Generate an NSS falling edge to wake a chip that is in sleep mode.
+
+        In sleep mode the SX126x holds BUSY high and only wakes on a falling
+        edge of NSS (DS_SX1261-2 §9.3), so this transfer deliberately bypasses
+        the busyCheck() gate that every normal command goes through - a
+        sleeping chip could otherwise never receive any command at all.
+        Mirrors RadioLib SX126x::standby(wakeup=true). Harmless when awake:
+        0x00 is the NOP opcode.
+        """
+        if spi is None:
+            return
+        try:
+            if self._cs_define != -1:
+                cs_pin = _get_output_safe(self._cs_define)
+                if cs_pin is not None:
+                    cs_pin.write(False)
+                spi.xfer2([0x00])
+                if cs_pin is not None:
+                    cs_pin.write(True)
+            else:
+                spi.xfer2([0x00])
+        except Exception as e:
+            logger.warning(f"Wake-up NOP transfer failed: {e}")
+            return
+        # Wake-up time from sleep to STDBY_RC is well under a millisecond
+        # (DS table 8-2); give it a moment before the next command.
+        time.sleep(0.0005)
+
     def standby(self, option=STANDBY_RC):
+        # Wake the chip first in case it is asleep: SetStandby alone would be
+        # dropped by the busy gate because BUSY is held high in sleep mode.
+        self.wakeUpNop()
         self.setStandby(option)
 
-    def busyCheck(self, timeout: int = _busyTimeout):
+    def busyCheck(self, timeout: int = None):
         # wait for busy pin to LOW or timeout reached
+        if timeout is None:
+            timeout = self._busyTimeout
         busy_pin = _get_input_safe(self._busy)
         if busy_pin is None:
             return False  # Assume not busy to continue
@@ -1417,7 +1462,9 @@ class SX126x(BaseLoRa):
 
     def getStatus(self) -> int:
         buf = self._readBytes(0xC0, 1)
-        return buf[0]
+        # Empty read = command dropped because BUSY was stuck high; return an
+        # invalid status (mode 0x00 matches no STATUS_MODE_*) instead of raising.
+        return buf[0] if buf else 0x00
 
     def getRxBufferStatus(self) -> tuple:
         buf = self._readBytes(0x13, 3)
@@ -1479,6 +1526,11 @@ class SX126x(BaseLoRa):
 
     def _writeBytes(self, opCode: int, data: tuple, nBytes: int):
         if self.busyCheck():
+            logger.warning(
+                "SPI command 0x%02X dropped: BUSY stuck high "
+                "(chip asleep, mid-command, or wedged)",
+                opCode,
+            )
             return
 
         buf = [opCode]
@@ -1496,6 +1548,11 @@ class SX126x(BaseLoRa):
 
     def _readBytes(self, opCode: int, nBytes: int, address: tuple = (), nAddress: int = 0) -> tuple:
         if self.busyCheck():
+            logger.warning(
+                "SPI read 0x%02X dropped: BUSY stuck high "
+                "(chip asleep, mid-command, or wedged)",
+                opCode,
+            )
             return ()
 
         buf = [opCode]

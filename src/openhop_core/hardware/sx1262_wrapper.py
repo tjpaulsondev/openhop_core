@@ -26,6 +26,16 @@ class SX1262Radio(LoRaRadio):
     # Common timing constants to avoid magic numbers
     RADIO_TIMING_DELAY = 0.01  # 10ms delay for standard radio operations
 
+    # Standby retry window during init: the SX126x is known to refuse the
+    # first command(s) after reset (RadioLib retries for the same 1 s).
+    _STANDBY_RETRY_TIMEOUT = 1.0  # seconds
+    _STANDBY_RETRY_INTERVAL = 0.01  # seconds between retry attempts
+    # Per-command busy wait while initializing. Must be well below the retry
+    # window so a refused command (BUSY held high) costs one attempt, not the
+    # whole deadline. Startup BUSY excursions are sub-millisecond (DS table
+    # 8-2), so 100 ms is still generous.
+    _INIT_BUSY_TIMEOUT_MS = 100
+
     def __init__(
         self,
         bus_id: int = 0,
@@ -265,21 +275,46 @@ class SX1262Radio(LoRaRadio):
             return False
 
     def _basic_radio_setup(self, use_busy_check: bool = False) -> bool:
-        """Common radio setup: reset, standby, and LoRa packet type"""
-        self.lora.reset()
-        time.sleep(self._RADIO_TIMING_DELAY)  # Give hardware time to complete reset
-        self.lora.setStandby(self.lora.STANDBY_RC)
-        time.sleep(self._RADIO_TIMING_DELAY)  # Give hardware time to enter standby mode
+        """Common radio setup: reset, standby (with retries), and LoRa packet type.
 
-        # Check if standby mode was set correctly (different methods for different boards)
-        if use_busy_check:
-            if self.lora.busyCheck():
-                logger.error("Something wrong, can't set to standby mode")
-                return False
-        else:
-            if self.lora.getMode() != self.lora.STATUS_MODE_STDBY_RC:
-                logger.error("Something wrong, can't set to standby mode")
-                return False
+        Mirrors the RadioLib/meshtasticd init sequence: hardware reset, then
+        retry SetStandby(RC) until the deadline because the SX126x is known to
+        refuse the first command(s) after a reset. Each standby() attempt is
+        preceded by a busy-bypass NSS wake NOP, so a chip left in sleep mode
+        by a previous run (BUSY held high) is recovered without a power cycle.
+        """
+        # Clamp the per-command busy wait during init so the retry deadline is
+        # authoritative: with the production 5 s default, a dead chip would
+        # block ~5 s in the SetStandby busy gate plus ~5 s in verification per
+        # attempt before the deadline was ever consulted. Restored afterwards.
+        saved_busy_timeout = self.lora._busyTimeout
+        self.lora._busyTimeout = self._INIT_BUSY_TIMEOUT_MS
+        try:
+            if not self.lora.reset():
+                logger.warning(
+                    "SX1262 hardware reset incomplete - "
+                    "relying on NSS wake + standby retries to recover the chip"
+                )
+            time.sleep(self._RADIO_TIMING_DELAY)  # Give hardware time to complete reset
+
+            deadline = time.monotonic() + self._STANDBY_RETRY_TIMEOUT
+            while True:
+                self.lora.standby(self.lora.STANDBY_RC)
+                time.sleep(self._RADIO_TIMING_DELAY)  # Give hardware time to enter standby
+
+                # Check if standby mode was set correctly (different methods for different boards)
+                if use_busy_check:
+                    in_standby = not self.lora.busyCheck()
+                else:
+                    in_standby = self.lora.getMode() == self.lora.STATUS_MODE_STDBY_RC
+                if in_standby:
+                    break
+                if time.monotonic() >= deadline:
+                    logger.error("Something wrong, can't set to standby mode")
+                    return False
+                time.sleep(self._STANDBY_RETRY_INTERVAL)
+        finally:
+            self.lora._busyTimeout = saved_busy_timeout
 
         self.lora.setPacketType(self.lora.LORA_MODEM)
         return True
