@@ -1594,6 +1594,12 @@ class TestContextManager:
 
     def test_context_manager_calls_connect_disconnect(self):
         """Test context manager calls connect and disconnect"""
+        # Collect any instances leaked by earlier tests NOW: if one dies while
+        # disconnect is patched below, its __del__ -> cleanup() -> disconnect()
+        # lands on the mock and the call count reads 2 (order-dependent flake).
+        import gc
+
+        gc.collect()
         with patch.object(KissModemWrapper, "connect", return_value=True) as mock_connect:
             with patch.object(KissModemWrapper, "disconnect") as mock_disconnect:
                 with KissModemWrapper(port="/dev/null", auto_configure=False) as modem:
